@@ -645,6 +645,13 @@ static int ti_ads7950_probe(struct spi_device *spi)
 	st->hrtimer_trigger = iio_sw_trigger_create("hrtimer", dev_name(&spi->dev));
 	if (IS_ERR(st->hrtimer_trigger)) {
 		ret = PTR_ERR(st->hrtimer_trigger);
+		/*
+		 * The ADC drivers are initialized before the IIO trigger
+		 * drivers, so the hrtimer trigger type may not be registered
+		 * yet. Defer the probe until it is available.
+		 */
+		if (ret == -EINVAL && IS_ENABLED(CONFIG_IIO_HRTIMER_TRIGGER))
+			ret = -EPROBE_DEFER;
 		goto error_iio_device;
 	}
 
