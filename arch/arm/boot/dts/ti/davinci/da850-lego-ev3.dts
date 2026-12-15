@@ -776,16 +776,25 @@
 		pagesize = <64>;
 		read-only;
 		reg = <0x50>;
-		#address-cells = <1>;
-		#size-cells = <1>;
 
-		/* Hardware ID + Bluetooth MAC address */
-		hw_id: hw-id@3F00 {
-			reg = <0x3F00 12>;
-		};
+		/*
+		 * Hardware ID + Bluetooth MAC address.
+		 * Since kernel ~6.4 the nvmem core only parses direct-child
+		 * cells when the provider sets add_legacy_fixed_of_cells (at24
+		 * does not), so the cells must live under a "fixed-layout" node.
+		 */
+		nvmem-layout {
+			compatible = "fixed-layout";
+			#address-cells = <1>;
+			#size-cells = <1>;
 
-		bdaddr: bdaddr@3f06 {
-			reg = <0x3f06 0x06>;
+			hw_id: hw-id@3F00 {
+				reg = <0x3F00 12>;
+			};
+
+			bdaddr: bdaddr@3f06 {
+				reg = <0x3f06 0x06>;
+			};
 		};
 	};
 };
