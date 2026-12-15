@@ -205,7 +205,12 @@ static int davinci_gpio_probe(struct platform_device *pdev)
 	chips->chip.set = davinci_gpio_set;
 
 	chips->chip.ngpio = ngpio;
-	chips->chip.base = -1;
+	/*
+	 * ev3dev: legoev3-fiq and i2c-legoev3 request GPIOs by legacy number
+	 * and assume a 0-based DaVinci gpiochip. A dynamic base (512) breaks
+	 * them. Drop this once they use gpiod descriptors.
+	 */
+	chips->chip.base = 0;
 
 #ifdef CONFIG_OF_GPIO
 	chips->chip.parent = dev;
