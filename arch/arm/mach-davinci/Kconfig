@@ -30,6 +30,7 @@ config ARCH_DAVINCI_DA8XX
 config MACH_DAVINCI_LEGOEV3
 	bool "LEGO MINDSTORMS EV3 Programmable Brick"
 	depends on ARCH_DAVINCI_DA850
+	select GPIO_SYSFS if SYSFS
 	select DAVINCI_MUX
 	select CONFIG_DA850_UI_NONE
 	help
