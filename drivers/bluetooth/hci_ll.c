@@ -76,6 +76,7 @@ struct ll_struct {
 	spinlock_t hcill_lock;		/* HCILL state lock	*/
 	unsigned long hcill_state;	/* HCILL power state	*/
 	struct sk_buff_head tx_wait_q;	/* HCILL wait queue	*/
+	bool rx_restart;		/* drop the partly received packet */
 };
 
 /*
@@ -429,6 +430,11 @@ static int ll_recv(struct hci_uart *hu, const void *data, int count)
 	if (!test_bit(HCI_UART_REGISTERED, &hu->flags))
 		return -EUNATCH;
 
+	if (xchg(&ll->rx_restart, false)) {
+		kfree_skb(ll->rx_skb);
+		ll->rx_skb = NULL;
+	}
+
 	ll->rx_skb = h4_recv_buf(hu, ll->rx_skb, data, count,
 				 ll_recv_pkts, ARRAY_SIZE(ll_recv_pkts));
 	if (IS_ERR(ll->rx_skb)) {
@@ -607,6 +613,49 @@ static int ll_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
 	return PTR_ERR_OR_ZERO(skb);
 }
 
+/* Forget everything about the chip from before it was powered off. */
+static void ll_restart(struct hci_uart *hu)
+{
+	struct ll_struct *ll = hu->priv;
+	unsigned long flags;
+
+	serdev_device_write_flush(hu->serdev);
+
+	spin_lock_irqsave(&ll->hcill_lock, flags);
+	skb_queue_purge(&ll->tx_wait_q);
+	skb_queue_purge(&ll->txq);
+	ll->hcill_state = HCILL_AWAKE;
+	spin_unlock_irqrestore(&ll->hcill_lock, flags);
+
+	xchg(&ll->rx_restart, true);
+
+	if (hu->init_speed)
+		serdev_device_set_baudrate(hu->serdev, hu->init_speed);
+}
+
+static int ll_change_speed(struct hci_uart *hu, u32 speed)
+{
+	__le32 speed_le = cpu_to_le32(speed);
+	struct sk_buff *skb;
+
+	skb = __hci_cmd_sync(hu->hdev, HCI_VS_UPDATE_UART_HCI_BAUDRATE,
+			     sizeof(speed_le), &speed_le, HCI_INIT_TIMEOUT);
+	if (IS_ERR(skb))
+		return PTR_ERR(skb);
+	kfree_skb(skb);
+	serdev_device_set_baudrate(hu->serdev, speed);
+
+	/* The core sends its first command only once, so check here that the
+	 * chip answers at the new speed.
+	 */
+	skb = __hci_cmd_sync(hu->hdev, HCI_OP_RESET, 0, NULL, HCI_INIT_TIMEOUT);
+	if (IS_ERR(skb))
+		return PTR_ERR(skb);
+	kfree_skb(skb);
+
+	return 0;
+}
+
 static int ll_setup(struct hci_uart *hu)
 {
 	int err, retry = 3;
@@ -623,10 +672,19 @@ static int ll_setup(struct hci_uart *hu)
 
 	serdev_device_set_flow_control(serdev, true);
 
+	/* Operational speed if any */
+	if (hu->oper_speed)
+		speed = hu->oper_speed;
+	else if (hu->proto->oper_speed)
+		speed = hu->proto->oper_speed;
+	else
+		speed = 0;
+
 	do {
 		/* Reset the Bluetooth device */
 		gpiod_set_value_cansleep(lldev->enable_gpio, 0);
 		msleep(5);
+		ll_restart(hu);
 		gpiod_set_value_cansleep(lldev->enable_gpio, 1);
 		mdelay(100);
 		err = serdev_device_wait_for_cts(serdev, true, 200);
@@ -636,11 +694,13 @@ static int ll_setup(struct hci_uart *hu)
 		}
 
 		err = download_firmware(lldev);
+		if (!err && speed)
+			err = ll_change_speed(hu, speed);
 		if (!err)
 			break;
 
 		/* Toggle BT_EN and retry */
-		bt_dev_err(hu->hdev, "download firmware failed, retrying...");
+		bt_dev_err(hu->hdev, "setup failed (%d), retrying...", err);
 	} while (retry--);
 
 	if (err)
@@ -656,27 +716,6 @@ static int ll_setup(struct hci_uart *hu)
 		err = ll_set_bdaddr(hu->hdev, &lldev->bdaddr);
 		if (err)
 			hci_set_quirk(hu->hdev, HCI_QUIRK_INVALID_BDADDR);
-	}
-
-	/* Operational speed if any */
-	if (hu->oper_speed)
-		speed = hu->oper_speed;
-	else if (hu->proto->oper_speed)
-		speed = hu->proto->oper_speed;
-	else
-		speed = 0;
-
-	if (speed) {
-		__le32 speed_le = cpu_to_le32(speed);
-		struct sk_buff *skb;
-
-		skb = __hci_cmd_sync(hu->hdev, HCI_VS_UPDATE_UART_HCI_BAUDRATE,
-				     sizeof(speed_le), &speed_le,
-				     HCI_INIT_TIMEOUT);
-		if (!IS_ERR(skb)) {
-			kfree_skb(skb);
-			serdev_device_set_baudrate(serdev, speed);
-		}
 	}
 
 	return 0;
