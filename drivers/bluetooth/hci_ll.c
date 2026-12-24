@@ -640,8 +640,10 @@ static int ll_change_speed(struct hci_uart *hu, u32 speed)
 
 	skb = __hci_cmd_sync(hu->hdev, HCI_VS_UPDATE_UART_HCI_BAUDRATE,
 			     sizeof(speed_le), &speed_le, HCI_INIT_TIMEOUT);
-	if (IS_ERR(skb))
-		return PTR_ERR(skb);
+	if (IS_ERR(skb)) {
+		/* A chip that refuses keeps working at the initial speed. */
+		return PTR_ERR(skb) == -ETIMEDOUT ? -ETIMEDOUT : 0;
+	}
 	kfree_skb(skb);
 	serdev_device_set_baudrate(hu->serdev, speed);
 
@@ -690,7 +692,7 @@ static int ll_setup(struct hci_uart *hu)
 		err = serdev_device_wait_for_cts(serdev, true, 200);
 		if (err) {
 			bt_dev_err(hu->hdev, "Failed to get CTS");
-			return err;
+			continue;
 		}
 
 		err = download_firmware(lldev);
