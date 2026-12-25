@@ -59,6 +59,8 @@ static int __iio_hrtimer_set_sampling_frequency(struct iio_hrtimer_info *info,
  * @sw_trigger: a hrtimer trigger
  * @freq: the sampling rate in Hz
  *
+ * A running trigger uses the new rate at once instead of after the next sample.
+ *
  * Returns 0 on success or -EINVAL if the trigger is not an hrtimer trigger
  * or the frequency is out of range.
  */
@@ -66,14 +68,21 @@ int iio_hrtimer_set_sampling_frequency(struct iio_sw_trigger *sw_trigger,
 				       unsigned long freq)
 {
 	struct iio_hrtimer_info *info;
-
+	int ret;
 
 	if (sw_trigger->trigger_type != &iio_trig_hrtimer)
 		return -EINVAL;
 
 	info = iio_trigger_get_drvdata(sw_trigger->trigger);
 
-	return __iio_hrtimer_set_sampling_frequency(info, freq, 0);
+	ret = __iio_hrtimer_set_sampling_frequency(info, freq, 0);
+	if (ret)
+		return ret;
+
+	if (hrtimer_try_to_cancel(&info->timer) == 1)
+		hrtimer_start(&info->timer, info->period, HRTIMER_MODE_REL_HARD);
+
+	return 0;
 }
 EXPORT_SYMBOL_GPL(iio_hrtimer_set_sampling_frequency);
 
