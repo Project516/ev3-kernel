@@ -6,6 +6,7 @@
 
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
 #include <linux/delay.h>
@@ -99,6 +100,9 @@
 #define SPIFMT0		0x50
 
 #define DMA_MIN_BYTES	16
+
+#define POLL_MAX_US	250
+#define POLL_TIMEOUT_US	(100 * USEC_PER_MSEC)
 
 /* SPI Controller driver's private data. */
 struct davinci_spi {
@@ -441,6 +445,22 @@ static void davinci_spi_cleanup(struct spi_device *spi)
 		kfree(spicfg);
 }
 
+/*
+ * Setting up DMA or taking an interrupt per word costs a slow CPU more time than
+ * a short transfer takes.
+ */
+static bool davinci_spi_can_poll(struct spi_device *spi,
+				 struct spi_transfer *xfer)
+{
+	struct davinci_spi_config *spicfg = spi->controller_data;
+
+	if (spicfg && spicfg->io_type == SPI_IO_TYPE_POLL)
+		return true;
+
+	return xfer->len <= xfer->speed_hz /
+			    (BITS_PER_BYTE * USEC_PER_SEC / POLL_MAX_US);
+}
+
 static bool davinci_spi_can_dma(struct spi_controller *host,
 				struct spi_device *spi,
 				struct spi_transfer *xfer)
@@ -451,6 +471,7 @@ static bool davinci_spi_can_dma(struct spi_controller *host,
 	if (spicfg)
 		can_dma = (spicfg->io_type == SPI_IO_TYPE_DMA) &&
 			(xfer->len >= DMA_MIN_BYTES) &&
+			!davinci_spi_can_poll(spi, xfer) &&
 			!is_vmalloc_addr(xfer->rx_buf) &&
 			!is_vmalloc_addr(xfer->tx_buf);
 
@@ -533,6 +554,37 @@ out:
 	return errors;
 }
 
+/*
+ * The receive buffer holds one word and this loop can be preempted, so a word is
+ * only sent after the one before it was read.
+ */
+static u32 davinci_spi_poll(struct davinci_spi *dspi, u32 spidat1)
+{
+	u32 buf, errors;
+
+	while (dspi->wcount > 0) {
+		dspi->wcount--;
+		spidat1 &= 0xFFFF0000;
+		spidat1 |= dspi->get_tx(dspi) & 0xFFFF;
+		iowrite32(spidat1, dspi->base + SPIDAT1);
+
+		if (read_poll_timeout(ioread32, buf,
+				      !(buf & SPIBUF_RXEMPTY_MASK), 0,
+				      POLL_TIMEOUT_US, false,
+				      dspi->base + SPIBUF))
+			return SPIFLG_TIMEOUT_MASK;
+
+		dspi->get_rx(buf & 0xFFFF, dspi);
+		dspi->rcount--;
+
+		errors = ioread32(dspi->base + SPIFLG) & SPIFLG_ERROR_MASK;
+		if (errors)
+			return errors;
+	}
+
+	return 0;
+}
+
 static void davinci_spi_dma_rx_callback(void *data)
 {
 	struct davinci_spi *dspi = (struct davinci_spi *)data;
@@ -571,6 +623,7 @@ static int davinci_spi_bufs(struct spi_device *spi, struct spi_transfer *t)
 	struct davinci_spi_config *spicfg;
 	struct davinci_spi_platform_data *pdata;
 	unsigned long timeout;
+	bool poll = davinci_spi_can_poll(spi, t);
 
 	dspi = spi_controller_get_devdata(spi->controller);
 	pdata = &dspi->pdata;
@@ -593,9 +646,10 @@ static int davinci_spi_bufs(struct spi_device *spi, struct spi_transfer *t)
 
 	reinit_completion(&dspi->done);
 
-	if (!davinci_spi_can_dma(spi->controller, spi, t)) {
-		if (spicfg->io_type != SPI_IO_TYPE_POLL)
-			set_io_bits(dspi->base + SPIINT, SPIINT_MASKINT);
+	if (poll) {
+		errors = davinci_spi_poll(dspi, spidat1);
+	} else if (!davinci_spi_can_dma(spi->controller, spi, t)) {
+		set_io_bits(dspi->base + SPIINT, SPIINT_MASKINT);
 		/* start the transfer */
 		dspi->wcount--;
 		tx_data = dspi->get_tx(dspi);
@@ -661,7 +715,7 @@ static int davinci_spi_bufs(struct spi_device *spi, struct spi_transfer *t)
 	}
 
 	/* Wait for the transfer to complete */
-	if (spicfg->io_type != SPI_IO_TYPE_POLL) {
+	if (!poll) {
 		timeout = DIV_ROUND_UP(t->speed_hz, MSEC_PER_SEC);
 		timeout = DIV_ROUND_UP(t->len * 8, timeout);
 		/* Assume we are at most 2x slower than the nominal bus speed */
@@ -669,13 +723,6 @@ static int davinci_spi_bufs(struct spi_device *spi, struct spi_transfer *t)
 
 		if (wait_for_completion_timeout(&dspi->done, timeout) == 0)
 			errors = SPIFLG_TIMEOUT_MASK;
-	} else {
-		while (dspi->rcount > 0 || dspi->wcount > 0) {
-			errors = davinci_spi_process_events(dspi);
-			if (errors)
-				break;
-			cpu_relax();
-		}
 	}
 
 	clear_io_bits(dspi->base + SPIINT, SPIINT_MASKALL);
